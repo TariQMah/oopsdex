@@ -60,6 +60,20 @@ async function visit(path, change) {
   }
 }
 
+test("the search works in a browser that can't read every pattern", { skip }, async () => {
+  const page = await visit("/", (name, data) => {
+    if (name === "/search.json") {
+      const handbook = JSON.parse(data);
+      handbook.checks[0].match.push("(?new:x)"); // like (?i:x) in Safari before version 26
+      return JSON.stringify(handbook);
+    }
+    return name !== "/page.js" ? data : `${data}
+      lookUp("CSRF token mismatch.", false).then(({ words, sure }) =>
+        fetch("/told", { method: "POST", body: JSON.stringify({ words, id: sure?.id }) }));`;
+  });
+  assert.deepEqual(page, { words: ["Found it:"], id: "errors/php/laravel/csrf-token-mismatch" });
+});
+
 test("the page checks the example", { skip }, async () => {
   const page = await visit("/check/?example", (name, data) => (name !== "/check/report.js" ? data : `${data}
     const look = setInterval(() => {
