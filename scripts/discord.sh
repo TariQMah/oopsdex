@@ -1,18 +1,16 @@
 #!/usr/bin/env bash
-# Posts news in our Discord server. Used by discord.yml, new-tasks.yml, review.yml,
-# release.yml and website.yml in .github/workflows.
+# Posts news in our Discord server. Used by discord.yml, new-tasks.yml, review.yml and
+# release.yml in .github/workflows. The messages that update themselves, thank-yous, new
+# versions and security problems are in internal/discord.
 #
 #   scripts/discord.sh release v0.3.0         a new release, in #announcements
-#   scripts/discord.sh merged <from> <to>     what these commits brought: a thank-you in
-#                                             #general, new entries in #errors and
-#                                             #security-checks
+#   scripts/discord.sh merged <from> <to>     the new entries that these commits brought,
+#                                             in #errors and #security-checks
 #   scripts/discord.sh task                   an open beginner task, in #general
 #   scripts/discord.sh tasks <run>            the beginner tasks that are new since the last
 #                                             run of new-tasks.yml, in #general
 #   scripts/discord.sh review <number>        a new pull request, in #github-updates. It
 #                                             mentions the role in DISCORD_REVIEWERS
-#   scripts/discord.sh versions <file>       the messages in this file, a JSON list, in
-#                                             #version-news. internal/news writes them
 #   scripts/discord.sh test                   a short message in each channel
 #
 # Each channel has a webhook. Its address is a secret, because everybody who knows it
@@ -78,7 +76,6 @@ What is new, and the download for Windows, macOS and Linux: $url/releases/tag/$1
 merged() {
   local commit commits
   commits=$(git rev-list --reverse "$1..$2")
-  for commit in $commits; do thank "$commit"; done
   if [ -z "$(git log --format= --name-only --diff-filter=A "$1..$2" -- handbook)" ]; then return; fi
   if ! wait_for_website "$2"; then
     echo "::warning::The website isn't ready, so the news links to the files on GitHub."
@@ -102,27 +99,6 @@ wait_for_website() {
     sleep "${WAIT_SECONDS:-10}"
   done
   return 1
-}
-
-# thank thanks the author of the pull request that brought a commit.
-thank() {
-  local pull author number title count
-  pull=$(gh api "repos/$repo/commits/$1/pulls" --jq '[.[] | select(.merged_at)][0] // empty')
-  if [ -z "$pull" ]; then return; fi
-  author=$(jq -r .user.login <<<"$pull")
-  number=$(jq -r .number <<<"$pull")
-  title=$(plain "$(jq -r .title <<<"$pull")")
-  if [ "$author" = "${repo%/*}" ] || [ "$(jq -r .user.type <<<"$pull")" = Bot ]; then return; fi
-
-  local text="**Thank you, $(plain "$author")!** 💛 Your pull request is merged: [$title]($url/pull/$number)"
-  # GitHub's search can be a little late, so it finds 0 or 1 for the first one.
-  count=$(gh api -X GET search/issues -f q="repo:$repo is:pr is:merged author:$author" --jq .total_count) || count=2
-  if [ "$count" -le 1 ]; then
-    text+="
-
-It's your first one here, welcome! Write a message in this channel to get the **Contributor** role."
-  fi
-  post GENERAL "$text"
 }
 
 # new_entries tells about the handbook entries that a commit added: security checks in
@@ -248,18 +224,6 @@ It's their first one here! The tests only start when you press **Approve workflo
   post GITHUB "$text" "$role"
 }
 
-# versions posts all messages in a file. It only fails if Discord accepts none of them. Then
-# website.yml tries again an hour later. After one that worked, that would post it twice.
-versions() {
-  local count i posted=0
-  count=$(jq length "$1")
-  for ((i = 0; i < count; i++)); do
-    if post VERSIONS "$(jq -r ".[$i]" "$1")"; then posted=$((posted + 1)); fi
-  done
-  echo "$posted of $count new messages about versions."
-  [ "$count" -eq 0 ] || [ "$posted" -gt 0 ]
-}
-
 test_channels() {
   local channel failed=0
   for channel in ANNOUNCEMENTS GENERAL ERRORS SECURITY GITHUB VERSIONS; do
@@ -274,7 +238,6 @@ case ${1:-} in
   task) task ;;
   tasks) tasks "$2" ;;
   review) review "$2" ;;
-  versions) versions "$2" ;;
   test) test_channels ;;
   *) sed -n '2,/^set/p' "$0" | sed '$d; s/^# \{0,1\}//' && exit 1 ;;
 esac
