@@ -26,19 +26,23 @@ packages` is the exception: it reads lists of packages, and checks them against 
 | `website/` | Turns the handbook into our website, with one page per entry |
 | `website/browser/` | The part of Oopsdex that the page `check/` runs in the browser |
 | `main.go` | Starts the program and builds the handbook into it |
+| `action.yml` | Our GitHub Action. It starts `scripts/action.sh` |
 | `internal/cli/` | The commands and what they print |
 | `internal/handbook/` | Reads the entries and checks them for mistakes |
-| `internal/logs/` | Reads logs of any size and encoding |
+| `internal/logs/` | Reads logs of any size and encoding, also while an app writes to them |
 | `internal/explain/` | Finds known errors in a log, or in all logs of a project |
 | `internal/check/` | Finds possible security problems in code |
 | `internal/watch/` | Finds the outside addresses in code and settings |
 | `internal/packages/` | Finds the packages of a project that have known security problems |
+| `internal/versions/` | Finds out which versions of languages and databases a project uses |
 | `internal/requests/` | Passes requests on to an app, and hides the secrets in what it shows |
 | `internal/dashboard/` | Shows errors, security problems and requests in one terminal screen |
 | `internal/project/` | Reads a project's own code, and knows its frameworks |
 | `internal/outage/` | Checks whether services like GitHub or npm are down |
+| `internal/news/` | Finds new versions and security problems for the page `news/` of the website |
+| `internal/discord/` | Keeps the lists in our Discord server up to date, and tells about important news |
 | `internal/update/` | Finds out whether this copy of Oopsdex is old |
-| `scripts/` | Building releases, creating starter issues, and news for our Discord server |
+| `scripts/` | Building releases, the GitHub Action, creating starter issues, and news for our Discord server |
 
 Each folder in `internal/` has one job and its own tests. `cli` uses the others,
 and they never use `cli`:
@@ -49,9 +53,13 @@ main → cli ─→ dashboard → explain, check, project, requests
            ├→ check     → handbook, logs, project
            ├→ watch     → handbook, project
            ├→ packages  → project
+           ├→ versions  → project
+           ├→ news
            ├→ outage    → project
            └→ update
 
+website → news, check, packages, handbook
+scripts/post → discord → news, handbook
 website/browser → check, packages, project, handbook
 
 project → logs
@@ -64,7 +72,9 @@ project → logs
 2. **Adding a framework means adding files.** If it needs a change in the
    program, the program is missing something general.
 3. **What Oopsdex reads stays on the user's computer.** This is also true for the website. `explain`, `check`
-   and `watch` never use the network. `watch -- <command>` only passes on what the app sends. A command that needs it says so in its help. `packages` also says what it
+   and `watch` never use the network, with one exception that somebody has to ask for:
+   `check --online` downloads `news.json` from our website, and compares the versions on the
+   computer. `watch -- <command>` only passes on what the app sends. A command that needs it says so in its help. `packages` also says what it
    sends before the result. The page `check/` asks about packages only after a click.
    So Oopsdex never looks for updates by itself: only `oopsdex update` asks GitHub. The hint
    that a copy is old comes from the date of the program file.
@@ -73,6 +83,20 @@ project → logs
 5. **No empty folders.** A folder is added together with the first thing in it.
 6. **Few dependencies.** Today there is one: `golang.org/x/term` from the Go team, which
    reads single keys on every system. A new one needs a good reason in its pull request.
+
+## How `oopsdex explain --follow` works
+
+It looks at the size of the log twice a second, and reads what is new:
+
+- `follow.go` in `internal/logs` starts at the end of the log and waits for more. It also goes
+  on if the log is emptied or replaced by a new one, as many tools do once a day.
+- `follow.go` in `internal/explain` decides what to show: a new error at once, and the same
+  one again at most every five seconds, only as a number.
+
+The log is only open for a moment each time, because on Windows an app can't rename its log
+while another program has it open. So the last lines before a log is replaced can be missed,
+if they came less than half a second before. The tests pass in a function that waits, and do
+the next step of the app in it. So they never wait for real time.
 
 ## How `oopsdex check` works
 
@@ -92,6 +116,22 @@ The checks in `handbook/security/secrets/` look for passwords and keys, and diff
   computer, so a password in them is fine. Its test asks Git about the same files.
 - A secret never leaves `internal/check`. `hideSecrets` cleans each line before it goes into
   the report, so the terminal, the dashboard and `--json` can't show one by mistake.
+
+## How the GitHub Action works
+
+`scripts/action.sh` downloads the newest release, runs `oopsdex check --json` and prints a line
+like `::error file=…,line=…::…` for each problem. GitHub shows that at the line in the pull
+request. Somebody who writes a version instead of `main` gets exactly that version.
+
+It runs in other people's projects, on code that strangers send. So three rules matter:
+
+- **A download is only started if it fits `checksums.txt`** of the same release.
+- **Values never become a part of a command.** `action.yml` passes them on as environment
+  variables. A folder can't become an option either.
+- **Names of files are escaped,** because a line break in one could start another command of
+  GitHub.
+
+`.github/workflows/action.yml` tries it on Linux, macOS and Windows, on Intel and ARM.
 
 ## How `oopsdex packages` works
 
@@ -120,6 +160,53 @@ Three rules keep it honest:
   list has problems.
 - **Use what the package manager reads.** A lock file has the exact versions, also of the
   packages that other packages need. `package.json` has only wishes like `^4.17.0`.
+
+## How the news on the website work
+
+Every hour, our bot starts `website.yml` (`bot/website.js`). It builds the website again, and
+`internal/news` looks for news:
+
+1. It reads `news.json` from our own website: the news of the last time.
+2. It adds the new and changed records from the official
+   [CVE list](https://github.com/CVEProject/cvelistV5), and reads the newest versions from
+   [endoflife.date](https://endoflife.date), npm and Flutter.
+3. The website gets the page `news/` and the file `news.json`.
+
+So nothing is saved in the repository, and the workflow needs no right to change it. If a source
+can't be reached, the old news stay, and the next run continues from there. Without an old
+`news.json`, it reads the last 30 days again.
+
+- **To add a language or framework,** copy a line in
+  [`products.go`](../internal/news/products.go). Its names there must be exactly the ones in the
+  CVE list: many other products have "laravel" or "angular" in their name.
+- **We only say which version to install if it comes from the list of versions,** never from a
+  security record. Some records name versions that only paying customers get.
+
+## How the Discord server stays up to date
+
+A channel with a message for everything is one that nobody reads. So `internal/discord` has two
+kinds of messages:
+
+- **How is it now?** One pinned message in each channel, which changes by itself: the versions
+  in `#version-news`, the beginner tasks in `#general`, the pull requests in `#github-updates`,
+  and the newest entries in `#errors` and `#security-checks`. Nobody gets a notification for a
+  change.
+- **What just happened?** A new message, because a change is silent: critical and high security
+  problems, a new version like PHP 8.6, support that ends, new beginner tasks and new pull
+  requests. New entries and thank-yous come once a day. If there is more later, a longer message
+  takes the place of the first one.
+
+The message about a pull request changes to "Merged" after the merge. For that, `review.yml`
+leaves an artifact whose name has the number of the pull request and of the message.
+
+Our server only sends a notification if somebody is mentioned. So the news about versions mention
+the role in the variable `DISCORD_NEWS`, once for each run. Without it, they mention nobody.
+
+The job `post` in `website.yml` runs `scripts/post` after each merge and every hour. GitHub keeps
+its notes in a cache (`discord.json`): which messages to change, and what it already told. If the
+notes are lost, it posts a new list, and somebody has to pin it. An alert waits until no new
+problem of that product came for 45 minutes, there is one a day for each product, and never the
+same twice. Releases and new tasks come from `scripts/discord.sh`.
 
 ## How the check on the website works
 

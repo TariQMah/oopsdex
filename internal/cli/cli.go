@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -21,10 +22,12 @@ import (
 	"github.com/ultradevx/oopsdex/internal/explain"
 	"github.com/ultradevx/oopsdex/internal/handbook"
 	"github.com/ultradevx/oopsdex/internal/logs"
+	"github.com/ultradevx/oopsdex/internal/news"
 	"github.com/ultradevx/oopsdex/internal/outage"
 	"github.com/ultradevx/oopsdex/internal/packages"
 	"github.com/ultradevx/oopsdex/internal/project"
 	"github.com/ultradevx/oopsdex/internal/update"
+	"github.com/ultradevx/oopsdex/internal/versions"
 	"github.com/ultradevx/oopsdex/internal/watch"
 )
 
@@ -34,7 +37,11 @@ Usage:
   oopsdex explain <file>...        explain the errors in one or more logs
   oopsdex explain "<error text>"   explain an error you paste, or search with a few words
   <command> 2>&1 | oopsdex explain explain what a command prints
+  oopsdex explain --follow <file>  wait for new errors in the log of a running app, and
+                                   explain each one once. Ctrl+C ends it
   oopsdex check [folder]           find possible security problems and passwords in your code
+  oopsdex check --online           also old versions of PHP, Node.js, PostgreSQL and others.
+                                   It downloads our list of news, and sends nothing
   oopsdex watch [folder]           list the outside addresses in your code
   oopsdex watch -- <command>       start your app and show which ones it contacts
   oopsdex dashboard [folder]       errors and security problems in one terminal screen
@@ -84,6 +91,8 @@ type App struct {
 	Program    update.Program   // this copy of Oopsdex
 	Releases   string           // the address that leads to the newest release
 	Advisories packages.Sources // who knows the security problems of packages
+	News       string           // the address of the news about versions
+	Wait       func() bool      // called by explain --follow until it returns false. nil = half a second, until Ctrl+C
 	Stdin      io.Reader
 	Stdout     io.Writer
 	Stderr     io.Writer
@@ -161,9 +170,13 @@ func (a App) Run(args []string) int {
 		var code int
 		switch cmd {
 		case "explain":
-			code, err = runExplain(args, entries, ageHint(a.Program, time.Now()), stdin, stdout, stderr)
+			if slices.Contains(args, "--follow") {
+				code, err = runFollow(args, entries, a.Wait, stdout, stderr)
+			} else {
+				code, err = runExplain(args, entries, ageHint(a.Program, time.Now()), stdin, stdout, stderr)
+			}
 		case "check":
-			code, err = runCheck(args, checks, stdout)
+			code, err = runCheck(args, checks, a.News, stdout)
 		case "watch":
 			code, err = runWatch(args, services, stdin, stdout, stderr)
 		case "dashboard":
@@ -280,6 +293,61 @@ func runExplain(args []string, entries []handbook.Entry, ageHint string, stdin i
 	return code, nil
 }
 
+// runFollow explains the errors that an app adds to its log, until the user stops it.
+func runFollow(args []string, entries []handbook.Entry, wait func() bool, stdout, stderr io.Writer) (int, error) {
+	var files []string
+	for _, a := range args {
+		switch {
+		case a == "--follow":
+		case a == "--json":
+			return 0, errors.New("--follow can't print JSON, because it has no end. Use one of the two")
+		case strings.HasPrefix(a, "-") && a != "-":
+			return 0, fmt.Errorf("unknown option %s", a)
+		default:
+			files = append(files, a)
+		}
+	}
+	if len(files) != 1 || files[0] == "-" {
+		return 0, errors.New("--follow needs one log file, like: oopsdex explain --follow storage/logs/laravel.log")
+	}
+	file := files[0]
+	info, err := os.Stat(file)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		fmt.Fprintf(stderr, "There is no file called %q yet. Oopsdex waits for it, and explains the errors in it. Ctrl+C ends it.\n", file)
+	case err != nil:
+		return 0, err
+	case info.IsDir():
+		return 0, isFolder(file)
+	default:
+		fmt.Fprintf(stderr, "Waiting for new errors in %s that the handbook knows. Ctrl+C ends it.\n", file)
+	}
+
+	if wait == nil {
+		stop := make(chan os.Signal, 1)
+		signal.Notify(stop, os.Interrupt)
+		defer signal.Stop(stop)
+		wait = func() bool {
+			select {
+			case <-stop:
+				return false
+			case <-time.After(500 * time.Millisecond):
+				return true
+			}
+		}
+	}
+	code := exitNothing
+	err = explain.Follow(file, entries, wait, func(f explain.Finding) {
+		code = exitOK
+		printFollowed(stdout, f)
+	})
+	return code, err
+}
+
+func isFolder(name string) error {
+	return fmt.Errorf("%s is a folder. Give a log file, like %s", name, filepath.Join(name, "error.log"))
+}
+
 // source is one thing the user asked to explain. The name is empty when it
 // isn't a file.
 type source struct {
@@ -311,7 +379,7 @@ func explainInput(in string, only bool, entries []handbook.Entry, stdin io.Reade
 	}
 	defer f.Close()
 	if info, err := f.Stat(); err == nil && info.IsDir() {
-		return source{}, fmt.Errorf("%s is a folder. Give a log file, like %s", in, filepath.Join(in, "error.log"))
+		return source{}, isFolder(in)
 	}
 	report, err := explain.Log(f, entries)
 	if errors.Is(err, logs.ErrDamaged) {
@@ -342,7 +410,9 @@ func folderAndJSON(cmd string, args []string) (folder string, asJSON bool, err e
 	return folder, asJSON, err
 }
 
-func runCheck(args []string, checks []handbook.Check, stdout io.Writer) (int, error) {
+func runCheck(args []string, checks []handbook.Check, newsAddress string, stdout io.Writer) (int, error) {
+	online := slices.Contains(args, "--online")
+	args = slices.DeleteFunc(slices.Clone(args), func(a string) bool { return a == "--online" })
 	folder, asJSON, err := folderAndJSON("check", args)
 	if err != nil {
 		return 0, err
@@ -352,7 +422,18 @@ func runCheck(args []string, checks []handbook.Check, stdout io.Writer) (int, er
 	if err != nil {
 		return 0, err
 	}
-	if report.Files == 0 && len(report.Findings) == 0 {
+	frameworks, err := project.Frameworks(folder)
+	if err != nil {
+		return 0, err
+	}
+	var used []versions.Version
+	if online {
+		if used, err = versions.Read(folder); err != nil {
+			return 0, err
+		}
+		used = versions.WithInstalled(used, frameworks)
+	}
+	if report.Files == 0 && len(report.Findings) == 0 && len(used) == 0 {
 		// Not "nothing found": in CI, a wrong folder must not look like success.
 		return 0, fmt.Errorf("found no code in %s that Oopsdex can check. It knows %s", folder, check.Languages(checks))
 	}
@@ -360,14 +441,29 @@ func runCheck(args []string, checks []handbook.Check, stdout io.Writer) (int, er
 	if len(report.Findings) > 0 {
 		code = exitProblem
 	}
-	if asJSON {
-		return code, printCheckJSON(stdout, report)
+	if !asJSON {
+		printCheck(stdout, report, frameworks) // also if our website can't be reached
 	}
-	frameworks, err := project.Frameworks(folder)
-	if err != nil {
-		return 0, err
+	var compared []comparedVersion
+	if online {
+		found, err := news.Load(newsAddress)
+		if err != nil {
+			return 0, err
+		}
+		compared = compareVersions(used, found, time.Now())
+		if slices.ContainsFunc(compared, comparedVersion.bad) {
+			code = exitProblem
+		}
 	}
-	printCheck(stdout, report, frameworks)
+	switch {
+	case asJSON:
+		return code, printCheckJSON(stdout, report, versionsJSON(compared))
+	case online:
+		printVersions(stdout, compared)
+	case len(frameworks) > 0:
+		fmt.Fprintln(stdout, "\nIs a version you use too old, like PHP or PostgreSQL? This also compares them with our")
+		fmt.Fprintln(stdout, "security news from the internet: oopsdex check --online")
+	}
 	return code, nil
 }
 

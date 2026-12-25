@@ -16,6 +16,7 @@ import (
 
 	"github.com/ultradevx/oopsdex/internal/check"
 	"github.com/ultradevx/oopsdex/internal/handbook"
+	"github.com/ultradevx/oopsdex/internal/news"
 	"github.com/ultradevx/oopsdex/internal/packages"
 )
 
@@ -33,6 +34,8 @@ type site struct {
 	Checks   []entry
 	Version  string            // the newest release, if we asked GitHub
 	People   []person          // everybody who helped, if we asked GitHub
+	News     *news.News        // if we asked for them
+	Today    string            // the day of the build, like 2026-12-17
 	pictures map[string][]byte // of these people
 	program  map[string][]byte // what the page check/ runs, see buildProgram
 	checks   []handbook.Check
@@ -73,17 +76,13 @@ type searchItem struct {
 // folder is one of the folders of an entry, like Laravel, with the list of its entries.
 type folder struct{ Name, Link string }
 
-// Folders are the folders of an entry. A language has its own part in the list, and the list
-// searches for the others.
+// Folders are the folders of an entry. The list has a part for each language and framework.
 func (e entry) Folders() []folder {
 	parts := strings.Split(e.Path, "/")
 	out := []folder{{map[bool]string{true: "Security", false: "Errors"}[e.IsCheck()], parts[0] + "/"}}
 	for i, name := range parts[1 : len(parts)-1] {
-		link := parts[0] + "/#" + name
-		if i > 0 {
-			link = parts[0] + "/?find=" + name
-		}
-		out = append(out, folder{handbook.FolderName(name), link})
+		id := strings.Join(parts[1:min(i, 1)+2], "/")
+		out = append(out, folder{handbook.FolderName(name), parts[0] + "/#" + id})
 	}
 	return out
 }
@@ -103,13 +102,6 @@ func language(e entry) string { return strings.Split(e.Path, "/")[1] }
 
 // IsCheck says whether it is a security check.
 func (e entry) IsCheck() bool { return strings.HasPrefix(e.Path, "security/") }
-
-// group is all entries of one language.
-type group struct {
-	ID      string
-	Title   string
-	Entries []entry
-}
 
 func load(files fs.FS, url string) (*site, error) {
 	errs, err := handbook.LoadErrors(files)
@@ -192,28 +184,6 @@ func summary(text string) string {
 	return out
 }
 
-// groups sorts entries by language. The largest group comes first.
-func groups(entries []entry) []group {
-	var out []group
-	for _, e := range entries {
-		id := language(e)
-		i := 0
-		for i < len(out) && out[i].ID != id {
-			i++
-		}
-		if i == len(out) {
-			out = append(out, group{ID: id, Title: handbook.FolderName(id)})
-		}
-		out[i].Entries = append(out[i].Entries, e)
-	}
-	for i := range out {
-		for j := i; j > 0 && len(out[j].Entries) > len(out[j-1].Entries); j-- {
-			out[j], out[j-1] = out[j-1], out[j]
-		}
-	}
-	return out
-}
-
 // page is what a template gets.
 type page struct {
 	Site        *site
@@ -226,6 +196,7 @@ type page struct {
 	Entry       entry
 	Systems     []system
 	Hint        string // example words for the search in a list
+	News        *newsPage
 	Policy      string // what the browser allows the page to do, see checkPolicy
 }
 
@@ -265,6 +236,17 @@ func (s *site) build() (map[string][]byte, error) {
 		return err
 	}
 
+	var newest *newsPage
+	if s.News != nil {
+		sum, err := s.News.Sum(s.Today)
+		if err != nil {
+			return nil, err
+		}
+		newest = &newsPage{sum, s.News.Checked.UTC().Format("2 January at 15:04 UTC")}
+		if files["news.json"], err = json.Marshal(s.News); err != nil {
+			return nil, err
+		}
+	}
 	err := errors.Join(
 		add("index.html", "start.html", page{Title: "Oopsdex: paste your error, get the fix", Groups: groups(s.Errors), Systems: systems,
 			Description: "Paste an error from your app and see what it means and how to fix it. Free and open source."}),
@@ -272,6 +254,8 @@ func (s *site) build() (map[string][]byte, error) {
 			Description: fmt.Sprintf("%d errors, explained in simple words: the cause and the fix.", len(s.Errors))}),
 		add("security/index.html", "list.html", page{Path: "security/", Title: "All security checks", Groups: groups(s.Checks), Hint: "SQL, HTML",
 			Description: fmt.Sprintf("%d security problems in code: the risk, and how to write it safely.", len(s.Checks))}),
+		add("news/index.html", "news.html", page{Path: "news/", Title: "News", News: newest,
+			Description: "New versions and security problems of the languages and frameworks that you use, and which version fixes them."}),
 		add("install/index.html", "install.html", page{Path: "install/", Title: "Install Oopsdex", Systems: systems,
 			Description: "Download Oopsdex for Windows, macOS or Linux, or install it with one command. Free and open source."}),
 		add("check/index.html", "check.html", page{Path: "check/", Title: "Check your project for security problems", Policy: checkPolicy,
@@ -372,6 +356,8 @@ var functions = template.FuncMap{
 	// before and after are the parts of an example around the message.
 	"before":    func(e entry) string { b, _, _ := strings.Cut(e.Example, e.Message); return b },
 	"after":     func(e entry) string { _, a, _ := strings.Cut(e.Example, e.Message); return a },
+	"logo":      logo,
+	"date":      date,
 	"checksums": func() string { return newest + "checksums.txt" },
 	"short":     func(link string) string { return strings.TrimSuffix(strings.TrimPrefix(link, "https://"), "/") },
 }

@@ -12,14 +12,14 @@ You only need Go. Run this from the main folder:
 
 ```sh
 go run ./website -serve   # shows the website on http://localhost:8080
-go run ./website -serve -online   # also with the newest version and the contributors
+go run ./website -serve -online   # also with the newest version, the contributors and the news
 go test ./website
 ```
 
 After a change, stop it with Ctrl+C and start it again.
 
-The page [check/](https://ultradevx.github.io/oopsdex/check/) has its own tests. They need
-Node.js 22 or newer, and Chrome:
+The page [check/](https://ultradevx.github.io/oopsdex/check/) and the lists have their own tests.
+They need Node.js 22 or newer, and Chrome:
 
 ```sh
 go run ./website
@@ -30,8 +30,11 @@ node --test website/check.test.js website/browser.test.js
 | --- | --- |
 | `main.go` | Writes the website into `website/public`, and shows it |
 | `site.go` | Reads the handbook and fills the pages |
+| `lists.go` | Sorts the lists by language and framework |
+| `logos/` | The logos in these lists. A new folder in the handbook works without one |
 | `install.go` | The files and commands on the install page |
 | `near.go` | Finds the similar errors for the end of each page |
+| `news.go` | Sorts the [news](https://ultradevx.github.io/oopsdex/news/). [internal/news](../internal/news) finds them |
 | `github.go` | Asks GitHub for the newest version, everybody who helped, and who added each entry |
 | `markdown.go` | Turns the text of an entry into HTML |
 | `check.go` | What the page `check/` needs: the program, the handbook, an example and its strict rule |
@@ -51,6 +54,8 @@ copied when the website is built.
 ## Publish it
 
 After a merge, [website.yml](../.github/workflows/website.yml) publishes it on GitHub Pages.
+Every hour, [our bot](../bot/website.js) starts it again, to look for news. After that, it
+[updates our Discord server](../docs/ARCHITECTURE.md#how-the-discord-server-stays-up-to-date).
 This needs one setting in the repository: **Settings** > **Pages** > **Source**: GitHub Actions.
 
 The fonts are [Rubik](static/fonts/rubik-LICENSE.txt) and

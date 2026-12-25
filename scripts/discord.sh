@@ -1,32 +1,27 @@
 #!/usr/bin/env bash
-# Posts news in our Discord server. Used by discord.yml, new-tasks.yml, review.yml and
-# release.yml in .github/workflows.
+# Posts news in our Discord server. Used by discord.yml, new-tasks.yml and release.yml in
+# .github/workflows. Everything else that Oopsie posts is in internal/discord.
 #
 #   scripts/discord.sh release v0.3.0         a new release, in #announcements
-#   scripts/discord.sh merged <from> <to>     what these commits brought: a thank-you in
-#                                             #general, new entries in #errors and
-#                                             #security-checks
 #   scripts/discord.sh task                   an open beginner task, in #general
 #   scripts/discord.sh tasks <run>            the beginner tasks that are new since the last
-#                                             run of new-tasks.yml, in #general
-#   scripts/discord.sh review <number>        a new pull request, in #github-updates. It
-#                                             mentions the role in DISCORD_REVIEWERS
+#                                             run of new-tasks.yml, in #general. It mentions
+#                                             the role in DISCORD_TASKS
 #   scripts/discord.sh test                   a short message in each channel
 #
 # Each channel has a webhook. Its address is a secret, because everybody who knows it
 # can post there: DISCORD_ANNOUNCEMENTS, DISCORD_GENERAL, DISCORD_ERRORS,
-# DISCORD_SECURITY and DISCORD_GITHUB. Without one, nothing is posted there. DRY_RUN=1 prints the messages
-# instead.
+# DISCORD_SECURITY, DISCORD_GITHUB and DISCORD_VERSIONS. Without one, nothing is posted there.
+# DRY_RUN=1 prints the messages instead.
 set -euo pipefail
 
 repo=${GITHUB_REPOSITORY:-ultradevx/oopsdex}
 url=https://github.com/$repo
-site=https://${repo%/*}.github.io/${repo#*/}
 all_tasks="$url/issues?q=is%3Aopen+label%3A%22good+first+issue%22"
 
 # In each channel, Oopsie has another job, with its own name and picture (docs/oopsie).
 # Oopsie Builder is in #github-updates, where GitHub itself posts too.
-declare -A jobs=([ANNOUNCEMENTS]=News [GENERAL]=Buddy [ERRORS]=Fixer [SECURITY]=Cyber [GITHUB]=Builder)
+declare -A jobs=([ANNOUNCEMENTS]=News [GENERAL]=Buddy [ERRORS]=Fixer [SECURITY]=Cyber [GITHUB]=Builder [VERSIONS]=Alert)
 
 # post <channel> <text> [everyone | number of a role] posts as the Oopsie of that channel.
 # Names and titles come from other people, so they can't mention anybody
@@ -73,93 +68,6 @@ release() {
 What is new, and the download for Windows, macOS and Linux: $url/releases/tag/$1" everyone
 }
 
-merged() {
-  local commit commits
-  commits=$(git rev-list --reverse "$1..$2")
-  for commit in $commits; do thank "$commit"; done
-  if [ -z "$(git log --format= --name-only --diff-filter=A "$1..$2" -- handbook)" ]; then return; fi
-  if ! wait_for_website "$2"; then
-    echo "::warning::The website isn't ready, so the news links to the files on GitHub."
-    site=''
-  fi
-  for commit in $commits; do new_entries "$commit"; done
-}
-
-# wait_for_website waits until the website with this commit, or a newer one, is published.
-# It asks GitHub and not the page: GitHub Pages remembers a "not found" for some time, so
-# asking for the page too early would make it worse.
-wait_for_website() {
-  local published status
-  for _ in $(seq "${WAIT_TRIES:-60}"); do
-    published=$(gh api "repos/$repo/actions/workflows/website.yml/runs?branch=main&status=success&per_page=1" \
-      --jq '.workflow_runs[0].head_sha // empty') || published=''
-    if [ -n "$published" ]; then
-      status=$(gh api "repos/$repo/compare/$1...$published" --jq .status) || status=''
-      if [ "$status" = identical ] || [ "$status" = ahead ]; then return; fi
-    fi
-    sleep "${WAIT_SECONDS:-10}"
-  done
-  return 1
-}
-
-# thank thanks the author of the pull request that brought a commit.
-thank() {
-  local pull author number title count
-  pull=$(gh api "repos/$repo/commits/$1/pulls" --jq '[.[] | select(.merged_at)][0] // empty')
-  if [ -z "$pull" ]; then return; fi
-  author=$(jq -r .user.login <<<"$pull")
-  number=$(jq -r .number <<<"$pull")
-  title=$(plain "$(jq -r .title <<<"$pull")")
-  if [ "$author" = "${repo%/*}" ] || [ "$(jq -r .user.type <<<"$pull")" = Bot ]; then return; fi
-
-  local text="**Thank you, $(plain "$author")!** 💛 Your pull request is merged: [$title]($url/pull/$number)"
-  # GitHub's search can be a little late, so it finds 0 or 1 for the first one.
-  count=$(gh api -X GET search/issues -f q="repo:$repo is:pr is:merged author:$author" --jq .total_count) || count=2
-  if [ "$count" -le 1 ]; then
-    text+="
-
-It's your first one here, welcome! Write a message in this channel to get the **Contributor** role."
-  fi
-  post GENERAL "$text"
-}
-
-# new_entries tells about the handbook entries that a commit added: security checks in
-# #security-checks, all others in #errors.
-new_entries() {
-  local security=SECURITY
-  # Without an address for #security-checks, the news still goes to #errors.
-  if [ -z "${DISCORD_SECURITY:-}" ]; then security=ERRORS; fi
-  list_entries "$1" ERRORS "New in the handbook" CONTRIBUTING.md 'handbook/*.md' ':!handbook/security/*'
-  list_entries "$1" "$security" "New security checks" CONTRIBUTING.md#adding-a-security-check 'handbook/security/*.md'
-}
-
-# list_entries <commit> <channel> <headline> <guide> <files...> posts the new files as a list.
-list_entries() {
-  local commit=$1 channel=$2 headline=$3 guide=$4 file title kind link list='' count=0
-  shift 4
-  while IFS= read -r file; do
-    title=$(git show "$commit:$file" | sed -n "s/^title: *//p" | head -1 | sed "s/^'\(.*\)'$/\1/; s/^\"\(.*\)\"$/\1/")
-    link=${file#handbook/}
-    link=$site/${link%.md}/
-    case $file in
-      handbook/security/*) kind='' ;; # the headline says it
-      handbook/services/*) kind='**Service:** ' link='' ;; # has no page on the website
-      *) kind='**Error:** ' ;;
-    esac
-    if [ -z "$site" ] || [ -z "$link" ]; then link=$url/blob/main/$file; fi
-    count=$((count + 1))
-    if [ "$count" -le 8 ]; then list+="
-• $kind[$(plain "$title")]($link)"; fi
-  done < <(git show --format= --name-only --diff-filter=A "$commit" -- "$@" ':!*/_template.md')
-  if [ "$count" -eq 0 ]; then return; fi
-  if [ "$count" -gt 8 ]; then list+="
-• … and $((count - 8)) more"; fi
-  post "$channel" "**$headline** 📖
-$list
-
-They are part of the next release. Do you know one that is missing? $url/blob/main/$guide"
-}
-
 # task picks one beginner task that nobody works on yet.
 task() {
   local issue
@@ -180,7 +88,7 @@ It's one small text file, and you don't need Go for it. Want it? Write a comment
 # looks from the start of the last run that worked to the start of this one, so each task
 # comes exactly once, also if Discord wasn't reachable in between.
 tasks() {
-  local since until new count list
+  local since until new count list role=${DISCORD_TASKS:-}
   until=$(gh api "repos/$repo/actions/runs/$1" --jq .created_at)
   since=$(gh api "repos/$repo/actions/workflows/new-tasks.yml/runs?status=success&per_page=1" \
     --jq '.workflow_runs[0].created_at // empty')
@@ -201,11 +109,18 @@ tasks() {
 • … and $((count - 8)) more"; fi
   local headline="$count new beginner tasks" ask="Want one? Write a comment on it"
   if [ "$count" -eq 1 ]; then headline="A new beginner task" ask="Want it? Write a comment on the task"; fi
-  post GENERAL "**$headline** 🛠️
+  local text="**$headline** 🛠️
 
 $list
 
 $ask, and ask in this channel if you get stuck. Here are all tasks: $all_tasks"
+  if [[ $role =~ ^[0-9]+$ ]]; then
+    text+="
+-# <@&$role>"
+  else
+    role=''
+  fi
+  post GENERAL "$text" "$role"
 }
 
 # list_tasks shows up to 8 of the tasks. If there are more, it takes some from the start, the
@@ -225,41 +140,18 @@ list_tasks() {
     done
 }
 
-# review asks the reviewers to look at a pull request.
-review() {
-  local pull title author text role=${DISCORD_REVIEWERS:-}
-  pull=$(gh api "repos/$repo/pulls/$1")
-  title=$(plain "$(jq -r '.title[:200]' <<<"$pull")")
-  author=$(plain "$(jq -r .user.login <<<"$pull")")
-  text="**New pull request** 👀 [$title]($url/pull/$1) by $author"
-  if jq -e '.author_association | IN("NONE", "FIRST_TIMER", "FIRST_TIME_CONTRIBUTOR")' <<<"$pull" >/dev/null; then
-    text+="
-
-It's their first one here! The tests only start when you press **Approve workflows to run** on that page."
-  fi
-  if [[ $role =~ ^[0-9]+$ ]]; then
-    text="<@&$role> $text"
-  else
-    role=''
-    echo "::notice::The variable DISCORD_REVIEWERS isn't the number of a role, so nobody is mentioned."
-  fi
-  post GITHUB "$text" "$role"
-}
-
 test_channels() {
   local channel failed=0
-  for channel in ANNOUNCEMENTS GENERAL ERRORS SECURITY GITHUB; do
-    post "$channel" "Hi, I'm Oopsie ${jobs[$channel]}! 👋 This is a test. From now on, I post news from GitHub here." || failed=1
+  for channel in ANNOUNCEMENTS GENERAL ERRORS SECURITY GITHUB VERSIONS; do
+    post "$channel" "Hi, I'm Oopsie ${jobs[$channel]}! 👋 This is a test. From now on, I post news here." || failed=1
   done
   return "$failed"
 }
 
 case ${1:-} in
   release) release "$2" ;;
-  merged) merged "$2" "$3" ;;
   task) task ;;
   tasks) tasks "$2" ;;
-  review) review "$2" ;;
   test) test_channels ;;
   *) sed -n '2,/^set/p' "$0" | sed '$d; s/^# \{0,1\}//' && exit 1 ;;
 esac
